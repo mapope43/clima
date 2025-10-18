@@ -1,0 +1,270 @@
+Servidor web esp32s3 con sensor de varios características
+/*
+  ESP32-S3 WROOM-1 N16R8 + BME680 (I2C) - Servidor Web (WebServer.h)
+  - Página en "/" con actualización automática cada 2 s (fetch a /api)
+  - Endpoint JSON en "/api"
+  - Muestra: T (°C), HR (%), Presión (hPa), Gas (Ω), Altitud (m), Punto de rocío (°C)
+  - I2C: SDA=GPIO8, SCL=GPIO9 (ajustable)
+
+  Requiere:
+    - Adafruit BME680 Library
+    - Adafruit Unified Sensor
+
+  Seleccioná en el IDE:
+    - Board: ESP32S3 Dev Module (o la de tu placa S3)
+    - Flash: 16MB, PSRAM: 8MB (si aplica), Partition Scheme acorde
+*/
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BME680.h>
+#include <ESPmDNS.h>
+
+// ==== CONFIG WiFi ====
+const char* WIFI_SSID = "TU_SSID";
+const char* WIFI_PASS = "TU_PASSWORD";
+const char* MDNS_HOST = "bme680";  // acceder como http://bme680.local/
+
+// ==== CONFIG I2C (ESP32-S3) ====
+#define SDA_PIN 8
+#define SCL_PIN 9
+
+// ==== BME680 ====
+Adafruit_BME680 bme;   // I2C
+uint8_t usedAddress = 0x00;
+float SEA_LEVEL_HPA = 1013.25; // Ajustá con el valor barométrico local si querés altitud más precisa
+
+// ==== Servidor Web ====
+WebServer server(80);
+
+// ==== Cache de mediciones ====
+struct Reading {
+  uint32_t ts;
+  bool ok;
+  float tC;
+  float rh;
+  float hPa;
+  float gas;
+  float altm;
+  float dew;
+} last;
+
+unsigned long lastSampleMs = 0;
+const unsigned long SAMPLE_PERIOD_MS = 1000;
+
+// ---------- Utilidades ----------
+float computeDewPoint(float tempC, float relHum) {
+  const float a = 17.62;
+  const float b = 243.12; // °C
+  float gamma = (a * tempC) / (b + tempC) + log(relHum / 100.0);
+  return (b * gamma) / (a - gamma);
+}
+
+bool initBME680() {
+  // Intentar 0x76 luego 0x77
+  if (bme.begin(0x76)) { usedAddress = 0x76; return true; }
+  if (bme.begin(0x77)) { usedAddress = 0x77; return true; }
+  return false;
+}
+
+void sampleOnce() {
+  Reading r;
+  r.ts = millis();
+  r.ok = bme.performReading();
+  if (r.ok) {
+    r.tC  = bme.temperature;
+    r.rh  = bme.humidity;
+    r.hPa = bme.pressure / 100.0;
+    r.gas = bme.gas_resistance;
+    r.altm = bme.readAltitude(SEA_LEVEL_HPA);
+    r.dew = computeDewPoint(r.tC, r.rh);
+  }
+  last = r;
+}
+
+// ---------- Handlers HTTP ----------
+String htmlPage() {
+  String h = R"HTML(
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>BME680 - ESP32-S3</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,"Helvetica Neue",Arial;
+         margin:0;padding:2rem;background:#0e1116;color:#e6e6e6}
+    .card{max-width:680px;margin:0 auto;background:#151a22;border:1px solid #222a35;
+          border-radius:16px;padding:1.25rem;box-shadow:0 8px 30px rgba(0,0,0,.35)}
+    h1{font-size:1.25rem;margin:0 0 .75rem}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.75rem}
+    .tile{background:#0f141b;border:1px solid #1e2633;border-radius:12px;padding:.9rem}
+    .k{opacity:.7;font-size:.9rem}
+    .v{font-size:1.25rem;margin-top:.25rem}
+    .ok{color:#76d275}.bad{color:#ff6b6b}
+    footer{opacity:.6;font-size:.85rem;margin-top:1rem}
+    code{background:#0f141b;padding:.2rem .4rem;border-radius:6px;border:1px solid #1e2633}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>BME680 • ESP32-S3 Web</h1>
+    <div id="status">Conectando…</div>
+    <div class="grid" id="grid" style="display:none">
+      <div class="tile"><div class="k">Temperatura</div><div class="v" id="t">–</div></div>
+      <div class="tile"><div class="k">Humedad</div><div class="v" id="h">–</div></div>
+      <div class="tile"><div class="k">Presión</div><div class="v" id="p">–</div></div>
+      <div class="tile"><div class="k">Gas (Ω)</div><div class="v" id="g">–</div></div>
+      <div class="tile"><div class="k">Altitud</div><div class="v" id="a">–</div></div>
+      <div class="tile"><div class="k">Punto de rocío</div><div class="v" id="d">–</div></div>
+    </div>
+    <footer>
+      API: <code>/api</code> • mDNS: <code id="mdns">—</code>
+    </footer>
+  </div>
+  <script>
+    const $ = id => document.getElementById(id);
+    const status = $("status");
+    const grid = $("grid");
+    const md = $("mdns");
+    md.textContent = window.location.hostname + ".local";
+
+    async function tick(){
+      try{
+        const r = await fetch("/api",{cache:"no-store"});
+        if(!r.ok) throw new Error(r.status);
+        const j = await r.json();
+        if(j.ok){
+          $("t").textContent = j.tC.toFixed(2) + " °C";
+          $("h").textContent = j.rh.toFixed(2) + " %";
+          $("p").textContent = j.hPa.toFixed(2) + " hPa";
+          $("g").textContent = Math.round(j.gas).toLocaleString("es-UY");
+          $("a").textContent = j.altm.toFixed(2) + " m";
+          $("d").textContent = j.dew.toFixed(2) + " °C";
+          status.innerHTML = 'Sensor <span class="ok">OK</span> • I²C 0x' + j.addr.toString(16);
+          grid.style.display = "";
+        } else {
+          status.innerHTML = 'Sensor <span class="bad">sin lectura</span>';
+        }
+      }catch(e){
+        status.innerHTML = 'Error de conexión (' + e + ')';
+      }
+    }
+    setInterval(tick, 2000);
+    tick();
+  </script>
+</body>
+</html>
+)HTML";
+  return h;
+}
+
+void handleRoot() {
+  server.send(200, "text/html; charset=utf-8", htmlPage());
+}
+
+void handleAPI() {
+  // Garantizar una lectura reciente (máx 1 s)
+  if (millis() - last.ts > 900) sampleOnce();
+
+  String j = "{";
+  j += "\"ok\":" + String(last.ok ? "true":"false") + ",";
+  j += "\"tC\":" + String(last.tC, 2) + ",";
+  j += "\"rh\":" + String(last.rh, 2) + ",";
+  j += "\"hPa\":" + String(last.hPa, 2) + ",";
+  j += "\"gas\":" + String(last.gas, 0) + ",";
+  j += "\"altm\":" + String(last.altm, 2) + ",";
+  j += "\"dew\":" + String(last.dew, 2) + ",";
+  j += "\"addr\":" + String(usedAddress) + ",";
+  j += "\"ms\":" + String(last.ts);
+  j += "}";
+  server.send(200, "application/json", j);
+}
+
+void handleNotFound() {
+  server.send(404, "text/plain", "404 Not Found");
+}
+
+// ---------- Setup ----------
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+
+  Serial.println();
+  Serial.println(F("ESP32-S3 + BME680 • WebServer"));
+
+  // I2C
+  Wire.begin(SDA_PIN, SCL_PIN);
+  if (!initBME680()) {
+    Serial.println(F("No se encontró BME680 en 0x76/0x77. Revisá cableado y dirección."));
+    // Seguimos levantando el server para diagnóstico vía /api (ok=false)
+  } else {
+    Serial.print(F("BME680 detectado en I2C 0x"));
+    Serial.println(usedAddress, HEX);
+
+    // Oversampling y filtro
+    bme.setTemperatureOversampling(BME680_OS_8X);
+    bme.setHumidityOversampling(BME680_OS_2X);
+    bme.setPressureOversampling(BME680_OS_4X);
+    bme.setIIRFilterSize(BME680_FILTER_SIZE_3);
+
+    // Gas heater
+    bme.setGasHeater(320, 150); // 320°C por 150 ms
+  }
+
+  // WiFi
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print(F("Conectando a WiFi"));
+  uint8_t dot = 0;
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    Serial.print('.');
+    delay(350);
+    if (++dot % 25 == 0) Serial.println();
+    if (millis() - t0 > 20000) break; // 20 s timeout para no colgar
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println();
+    Serial.print(F("WiFi OK • IP: "));
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println();
+    Serial.println(F("WiFi NO conectado (se sirve en AP local si habilitás WiFi.softAP)."));
+  }
+
+  // mDNS (opcional)
+  if (MDNS.begin(MDNS_HOST)) {
+    MDNS.addService("http", "tcp", 80);
+    Serial.print(F("mDNS: http://"));
+    Serial.print(MDNS_HOST);
+    Serial.println(F(".local/"));
+  } else {
+    Serial.println(F("mDNS no disponible."));
+  }
+
+  // HTTP routes
+  server.on("/", handleRoot);
+  server.on("/api", handleAPI);
+  server.onNotFound(handleNotFound);
+  server.begin();
+
+  // Primera muestra
+  sampleOnce();
+  Serial.println(F("Servidor HTTP iniciado."));
+}
+
+// ---------- Loop ----------
+void loop() {
+  server.handleClient();
+
+  // Muestreo periódico
+  unsigned long now = millis();
+  if (now - lastSampleMs >= SAMPLE_PERIOD_MS) {
+    lastSampleMs = now;
+    sampleOnce();
+  }
+}
